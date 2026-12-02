@@ -1,5 +1,9 @@
 # @rootly/backstage-plugin-entity-processor
 
+## 2.0.0
+
+- Target Catalog Node 3.x on the Backstage 1.57 dependency line.
+
 ## 1.4.0
 
 - Upgrade to Backstage 1.55.3 (`@backstage/plugin-catalog-node` 2.x, `@backstage/backend-plugin-api` 1.10)

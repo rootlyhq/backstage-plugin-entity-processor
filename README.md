@@ -374,7 +374,9 @@ const systemPage = (
 
 ## Configuring the Entity Processor ( required )
 
-The entity processor is a catalog backend module for the [new backend system](https://backstage.io/docs/backend-system/). It requires Backstage 1.48 or later (`@backstage/plugin-catalog-node` 2.x) and is tested against Backstage 1.55. Register it in `packages/backend/src/index.ts`:
+The entity processor is a catalog backend module for the [new backend system](https://backstage.io/docs/backend-system/). Version 2 targets `@backstage/plugin-catalog-node` 3.x, which ships with Backstage 1.57. Use the 1.x release line if your backend still uses Catalog Node 2.x.
+
+Register it in `packages/backend/src/index.ts`:
 
 ```ts
 // packages/backend/src/index.ts
