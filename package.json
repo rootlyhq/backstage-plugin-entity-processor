@@ -65,7 +65,7 @@
     "braces": "^3.0.3",
     "cipher-base": "^1.0.5",
     "cookie": "^0.7.2",
-    "cross-spawn": "^7.0.6",
+    "cross-spawn": "^7.1.2",
     "elliptic": "^6.6.1",
     "express": "^4.22.2",
     "flatted": "^3.4.2",
