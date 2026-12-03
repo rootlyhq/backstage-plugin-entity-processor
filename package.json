@@ -60,7 +60,7 @@
     "ajv@npm:^8.10.0": "npm:^8.18.0",
     "ajv@npm:^8.9.0": "npm:^8.18.0",
     "bn.js": "^5.2.3",
-    "body-parser": "^1.20.6",
+    "body-parser": "^1.20.9",
     "brace-expansion": "^5.0.8",
     "braces": "^3.0.3",
     "cipher-base": "^1.0.5",
