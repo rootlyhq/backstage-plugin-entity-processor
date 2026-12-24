@@ -12,8 +12,7 @@ updates:
       - "dependencies"
     open-pull-requests-limit: 20
     cooldown:
-      default-days: 3
-      semver-major-days: 7
+      default-days: 7
     groups:
       minor-and-patch:
         applies-to: version-updates
@@ -33,7 +32,7 @@ updates:
       - "kwent"
     open-pull-requests-limit: 20
     cooldown:
-      default-days: 3
+      default-days: 7
     groups:
       github-actions:
         patterns:
