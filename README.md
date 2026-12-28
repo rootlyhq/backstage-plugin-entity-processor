@@ -85,6 +85,17 @@ proxy:
         Authorization: Bearer ${ROOTLY_SANDBOX_TOKEN}
 ```
 
+### Refresh interval
+
+The entity processor sends an entity to Rootly when something Rootly receives has changed: its name, namespace, description, owner, PagerDuty service id, or any `rootly.com/` annotation. Unchanged entities are sent again about once an hour, spread out so a large catalog does not refresh all at once. An edit or a deletion made in Rootly can therefore last up to an hour before Backstage restores its own values. An entity that Rootly did not accept is tried again on the next catalog pass.
+
+To use another interval, add this to `app-config.yaml`:
+
+```yaml
+rootlyEntityProcessor:
+  refreshInterval: { minutes: 30 } # { seconds: 0 } syncs on every catalog pass
+```
+
 ### Annotations
 
 Available annotations are the following:

@@ -5,8 +5,11 @@ import {
   RootConfigService,
 } from '@backstage/backend-plugin-api';
 import { Entity, stringifyEntityRef } from '@backstage/catalog-model';
+import { readDurationFromConfig } from '@backstage/config';
+import { durationToMilliseconds } from '@backstage/types';
 import {
   CatalogProcessor,
+  CatalogProcessorCache,
   CatalogProcessorEmit,
 } from '@backstage/plugin-catalog-node';
 import { LocationSpec } from '@backstage/plugin-catalog-common';
@@ -32,6 +35,16 @@ import {
   ROOTLY_ANNOTATION_SERVICE_SLUG,
   RootlyEntity,
 } from '@rootly/backstage-plugin-common';
+import { SyncClient } from './SyncClient';
+import {
+  fingerprintOf,
+  SyncResult,
+  SyncStateStore,
+  SyncTargetType,
+} from './syncState';
+
+const REFRESH_INTERVAL_KEY = 'rootlyEntityProcessor.refreshInterval';
+const DEFAULT_REFRESH_INTERVAL_MS = 60 * 60 * 1000;
 
 /**
  * A function which given an entity, determines if it should be processed for linguist tags.
@@ -51,6 +64,7 @@ export class RootlyEntityProcessor implements CatalogProcessor {
   private auth: AuthService;
   private discovery: DiscoveryService;
   private config: RootConfigService;
+  private refreshIntervalMs: number;
 
   private shouldProcessEntity: ShouldProcessEntity = (entity: Entity) => {
     return (
@@ -107,6 +121,7 @@ export class RootlyEntityProcessor implements CatalogProcessor {
     this.auth = auth;
     this.discovery = discovery;
     this.config = config;
+    this.refreshIntervalMs = readRefreshInterval(config);
     console.log('RootlyEntityProcessor initialized');
   }
 
@@ -121,37 +136,14 @@ export class RootlyEntityProcessor implements CatalogProcessor {
     config: RootConfigService;
     organizationId?: string;
   }) => {
-    const configKeys = config.getConfig('rootly').keys();
-
-    let apiProxyPath = config.getOptionalString(
-      `rootly.${configKeys.at(0)}.proxyPath`,
-    );
-
-    if (organizationId) {
-      apiProxyPath = config.getOptionalString(
-        `rootly.${organizationId}.proxyPath`,
-      );
-    } else if (configKeys.length > 1) {
-      let defaultOrgId = config.getConfig('rootly').keys().at(0);
-      for (const orgId of config.getConfig('rootly').keys()) {
-        if (config.getOptionalBoolean(`rootly.${orgId}.isDefault`)) {
-          defaultOrgId = orgId;
-          break;
-        }
-      }
-      apiProxyPath = config.getOptionalString(
-        `rootly.${defaultOrgId}.proxyPath`,
-      );
-    }
-
     const token = auth.getPluginRequestToken({
       onBehalfOf: await auth.getOwnServiceCredentials(),
       targetPluginId: 'proxy', // e.g. 'catalog'
     });
 
-    const client = new RootlyApi({
+    const client = new SyncClient({
       apiProxyUrl: discovery.getBaseUrl('proxy'),
-      apiProxyPath: apiProxyPath,
+      apiProxyPath: resolveProxyPath(config, organizationId),
       apiToken: token,
     });
     return client;
@@ -165,51 +157,75 @@ export class RootlyEntityProcessor implements CatalogProcessor {
     entity: Entity,
     location: LocationSpec,
     emit: CatalogProcessorEmit,
+    cache?: CatalogProcessorCache,
   ): Promise<Entity> {
-    if (this.shouldProcessEntity(entity)) {
-      const organizationId =
-        entity.metadata.annotations?.[ROOTLY_ANNOTATION_ORG_ID];
-      const rootlyClient = await this.useRootlyClient({
-        auth: this.auth,
-        discovery: this.discovery,
-        config: this.config,
-        organizationId: organizationId,
-      });
-      if (this.serviceIdAnnotations(entity) && entity.kind === 'Component') {
-        return this.processRootlyService(
-          rootlyClient,
-          organizationId,
-          entity,
-          location,
-          emit,
-        );
-      } else if (this.functionalityIdAnnotations(entity)) {
-        return this.processRootlyFunctionality(
-          rootlyClient,
-          organizationId,
-          entity,
-          location,
-          emit,
-        );
-      } else if (this.teamIdAnnotations(entity) && entity.kind === 'Group') {
-        return this.processRootlyTeam(
-          rootlyClient,
-          organizationId,
-          entity,
-          location,
-          emit,
-        );
-      } else if (this.catalogEntityIdAnnotations(entity)) {
-        return this.processRootlyCatalogEntity(
-          rootlyClient,
-          organizationId,
-          entity,
-          location,
-          emit,
-        );
-      }
+    const store = new SyncStateStore(cache, this.refreshIntervalMs);
+    const type = this.syncTargetType(entity);
+    if (!type) {
+      await store.forget();
+      return entity;
     }
-    return entity;
+
+    const organizationId =
+      entity.metadata.annotations?.[ROOTLY_ANNOTATION_ORG_ID];
+    const fingerprint = fingerprintOf({
+      entity,
+      type,
+      proxyPath: resolveProxyPath(this.config, organizationId),
+      refreshIntervalMs: this.refreshIntervalMs,
+    });
+
+    const lastSync = await store.current(fingerprint);
+    if (lastSync) {
+      updateAnnotations(entity, organizationId, {
+        [`${type}Id`]: lastSync.targetId,
+      });
+      return entity;
+    }
+
+    const rootlyClient = await this.useRootlyClient({
+      auth: this.auth,
+      discovery: this.discovery,
+      config: this.config,
+      organizationId: organizationId,
+    });
+    const result: SyncResult = {};
+    const processed = await this.processorFor(type)(
+      rootlyClient,
+      organizationId,
+      entity,
+      location,
+      emit,
+      result,
+    );
+    await store.record(
+      fingerprint,
+      rootlyClient.teamLookupFailed ? {} : result,
+    );
+    return processed;
+  }
+
+  private syncTargetType(entity: Entity): SyncTargetType | undefined {
+    if (!this.shouldProcessEntity(entity)) return undefined;
+    if (this.serviceIdAnnotations(entity) && entity.kind === 'Component') {
+      return 'service';
+    }
+    if (this.functionalityIdAnnotations(entity)) return 'functionality';
+    if (this.teamIdAnnotations(entity) && entity.kind === 'Group') {
+      return 'team';
+    }
+    return this.catalogEntityIdAnnotations(entity)
+      ? 'catalogEntity'
+      : undefined;
+  }
+
+  private processorFor(type: SyncTargetType) {
+    return {
+      service: this.processRootlyService,
+      functionality: this.processRootlyFunctionality,
+      team: this.processRootlyTeam,
+      catalogEntity: this.processRootlyCatalogEntity,
+    }[type].bind(this);
   }
 
   async processRootlyService(
@@ -218,6 +234,7 @@ export class RootlyEntityProcessor implements CatalogProcessor {
     entity: Entity,
     _location: LocationSpec,
     _emit: CatalogProcessorEmit,
+    result: SyncResult = {},
   ): Promise<Entity> {
     const entityTriplet = stringifyEntityRef({
       namespace: entity.metadata.namespace,
@@ -259,6 +276,7 @@ export class RootlyEntityProcessor implements CatalogProcessor {
             updateAnnotations(entity, organizationId, {
               serviceId: response.data.id,
             });
+            result.targetId = response.data.id;
           }
         } else {
           const response = await rootlyClient.updateServiceEntity(
@@ -268,12 +286,13 @@ export class RootlyEntityProcessor implements CatalogProcessor {
           updateAnnotations(entity, organizationId, {
             serviceId: response.data.id,
           });
+          result.targetId = response.data.id;
         }
       }
     } catch (error) {
       if (error instanceof Error) {
         if (
-          (error.cause as any).status === 404 &&
+          statusOf(error) === 404 &&
           entity.metadata.annotations?.[ROOTLY_ANNOTATION_SERVICE_AUTO_IMPORT]
         ) {
           try {
@@ -302,6 +321,7 @@ export class RootlyEntityProcessor implements CatalogProcessor {
     entity: Entity,
     _location: LocationSpec,
     _emit: CatalogProcessorEmit,
+    result: SyncResult = {},
   ): Promise<Entity> {
     const entityTriplet = stringifyEntityRef({
       namespace: entity.metadata.namespace,
@@ -344,6 +364,7 @@ export class RootlyEntityProcessor implements CatalogProcessor {
             updateAnnotations(entity, organizationId, {
               functionalityId: response.data.id,
             });
+            result.targetId = response.data.id;
           }
         } else {
           const response = await rootlyClient.updateFunctionalityEntity(
@@ -353,12 +374,13 @@ export class RootlyEntityProcessor implements CatalogProcessor {
           updateAnnotations(entity, organizationId, {
             functionalityId: response.data.id,
           });
+          result.targetId = response.data.id;
         }
       }
     } catch (error) {
       if (error instanceof Error) {
         if (
-          (error.cause as any).status === 404 &&
+          statusOf(error) === 404 &&
           entity.metadata.annotations?.[
             ROOTLY_ANNOTATION_FUNCTIONALITY_AUTO_IMPORT
           ]
@@ -389,6 +411,7 @@ export class RootlyEntityProcessor implements CatalogProcessor {
     entity: Entity,
     _location: LocationSpec,
     _emit: CatalogProcessorEmit,
+    result: SyncResult = {},
   ): Promise<Entity> {
     const entityTriplet = stringifyEntityRef({
       namespace: entity.metadata.namespace,
@@ -428,6 +451,7 @@ export class RootlyEntityProcessor implements CatalogProcessor {
             updateAnnotations(entity, organizationId, {
               teamId: response.data.id,
             });
+            result.targetId = response.data.id;
           }
         } else {
           const response = await rootlyClient.updateTeamEntity(
@@ -437,12 +461,13 @@ export class RootlyEntityProcessor implements CatalogProcessor {
           updateAnnotations(entity, organizationId, {
             teamId: response.data.id,
           });
+          result.targetId = response.data.id;
         }
       }
     } catch (error) {
       if (error instanceof Error) {
         if (
-          (error.cause as any).status === 404 &&
+          statusOf(error) === 404 &&
           entity.metadata.annotations?.[ROOTLY_ANNOTATION_TEAM_AUTO_IMPORT]
         ) {
           try {
@@ -471,6 +496,7 @@ export class RootlyEntityProcessor implements CatalogProcessor {
     entity: Entity,
     _location: LocationSpec,
     _emit: CatalogProcessorEmit,
+    result: SyncResult = {},
   ): Promise<Entity> {
     const entityTriplet = stringifyEntityRef({
       namespace: entity.metadata.namespace,
@@ -498,6 +524,7 @@ export class RootlyEntityProcessor implements CatalogProcessor {
           updateAnnotations(entity, organizationId, {
             catalogEntityId: response.data.id,
           });
+          result.targetId = response.data.id;
         } else {
           const response = await rootlyClient.updateCatalogEntityEntity(
             entity as RootlyEntity,
@@ -506,12 +533,13 @@ export class RootlyEntityProcessor implements CatalogProcessor {
           updateAnnotations(entity, organizationId, {
             catalogEntityId: response.data.id,
           });
+          result.targetId = response.data.id;
         }
       }
     } catch (error) {
       if (error instanceof Error) {
         if (
-          (error.cause as any).status === 404 &&
+          statusOf(error) === 404 &&
           entity.metadata.annotations?.[
             ROOTLY_ANNOTATION_CATALOG_ENTITY_AUTO_IMPORT
           ]
@@ -533,7 +561,7 @@ export class RootlyEntityProcessor implements CatalogProcessor {
             } catch (importError: unknown) {
               if (
                 importError instanceof Error &&
-                (importError.cause as any)?.status === 422
+                statusOf(importError) === 422
               ) {
                 this.logger.info(
                   `[ROOTLY PLUGIN] Catalog entity already exists, skipping import for ${entityTriplet}`,
@@ -559,6 +587,48 @@ export class RootlyEntityProcessor implements CatalogProcessor {
 
     return entity;
   }
+}
+
+function readRefreshInterval(config: RootConfigService): number {
+  if (!config.has(REFRESH_INTERVAL_KEY)) return DEFAULT_REFRESH_INTERVAL_MS;
+
+  return durationToMilliseconds(
+    readDurationFromConfig(config, { key: REFRESH_INTERVAL_KEY }),
+  );
+}
+
+function resolveProxyPath(
+  config: RootConfigService,
+  organizationId: string | undefined,
+): string | undefined {
+  const configKeys = config.getConfig('rootly').keys();
+
+  let apiProxyPath = config.getOptionalString(
+    `rootly.${configKeys.at(0)}.proxyPath`,
+  );
+
+  if (organizationId) {
+    apiProxyPath = config.getOptionalString(
+      `rootly.${organizationId}.proxyPath`,
+    );
+  } else if (configKeys.length > 1) {
+    let defaultOrgId = config.getConfig('rootly').keys().at(0);
+    for (const orgId of config.getConfig('rootly').keys()) {
+      if (config.getOptionalBoolean(`rootly.${orgId}.isDefault`)) {
+        defaultOrgId = orgId;
+        break;
+      }
+    }
+    apiProxyPath = config.getOptionalString(
+      `rootly.${defaultOrgId}.proxyPath`,
+    );
+  }
+
+  return apiProxyPath;
+}
+
+function statusOf(error: Error): number | undefined {
+  return (error.cause as { status?: number } | undefined)?.status;
 }
 
 export type AnnotationUpdateProps = {
