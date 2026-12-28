@@ -1,5 +1,11 @@
 # @rootly/backstage-plugin-entity-processor
 
+## Unreleased
+
+- Skip all Rootly API calls for an entity when nothing sent to Rootly has changed since its last successful sync. The entity keeps the same annotations as before
+- Send every entity in full again about once an hour. Set `rootlyEntityProcessor.refreshInterval` to change this, or to `{ seconds: 0 }` to sync on every pass as before
+- Log request errors that carry no HTTP status instead of failing the entity's processing
+
 ## 2.0.0
 
 - Target Catalog Node 3.x on the Backstage 1.57 dependency line.
